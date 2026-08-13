@@ -77,32 +77,48 @@ type MetadataInspection struct {
 	Path          string
 	DBHeader      DBHeader
 	SchemaRecords []Row
+	// Skipped 记录遍历 sqlite_schema 树时无法解析的页或 cell，便于观测降级行为，
+	// 不影响已成功解析的记录。与 PageWalk.Skipped 语义一致。
+	Skipped []SkippedPage
 }
 
 func (i *Inspector) InspectDatabaseMetadata() (*MetadataInspection, error) {
-	page, err := i.InspectPage(1)
-	if err != nil {
-		return nil, err
-	}
-
 	definition, err := ParseSchemaDefinitionSQL(sqliteSchemaTableSQL)
 	if err != nil {
 		return nil, err
 	}
 
-	if page.BTreePage.PageHeader.PageKind.Value != LeafTableBTreePage {
-		return nil, fmt.Errorf("page 1 is page kind 0x%02x, want leaf table page", page.BTreePage.PageHeader.PageKind.Value)
+	// sqlite_schema 是以页 1 为根的 table b-tree。schema 较大时页 1 会变成 interior 页，
+	// 真正的记录散落在子页里，所以必须遍历整棵树收集所有叶子 cell，而不是只看页 1。
+	sources, skipped, err := i.collectTableLeafCells(1)
+	if err != nil {
+		return nil, err
 	}
 
-	schemaRecords := make([]Row, 0, len(page.BTreePage.TableLeafCells))
-	for idx, cell := range page.BTreePage.TableLeafCells {
-		if cell.ParsedPayload == nil {
-			return nil, fmt.Errorf("sqlite_schema cell %d on page 1 payload is missing", idx)
+	schemaRecords := make([]Row, 0, len(sources))
+	for idx, source := range sources {
+		if source.cell.ParsedPayload == nil {
+			skipped = append(skipped, SkippedPage{Page: source.page.PageNumber, Reason: fmt.Sprintf("sqlite_schema cell %d payload is missing", idx)})
+			continue
 		}
 
-		record, err := ParseRecord(cell.ParsedPayload, definition)
+		// 重组完整 payload（含溢出页），再用完整字节解码记录。
+		fullPayload, err := i.assembleTableLeafPayload(source.cell, source.page)
 		if err != nil {
-			return nil, fmt.Errorf("sqlite_schema cell %d on page 1: %w", idx, err)
+			skipped = append(skipped, SkippedPage{Page: source.page.PageNumber, Reason: fmt.Sprintf("sqlite_schema cell %d payload assembly: %v", idx, err)})
+			continue
+		}
+
+		payload, err := parseRecordPayload(fullPayload, source.page.PageNumber, i.dbHeader.PageSize, int(source.cell.Meta.StartOffset))
+		if err != nil {
+			skipped = append(skipped, SkippedPage{Page: source.page.PageNumber, Reason: fmt.Sprintf("sqlite_schema cell %d record decode: %v", idx, err)})
+			continue
+		}
+
+		record, err := ParseRecord(payload, definition)
+		if err != nil {
+			skipped = append(skipped, SkippedPage{Page: source.page.PageNumber, Reason: fmt.Sprintf("sqlite_schema cell %d projection: %v", idx, err)})
+			continue
 		}
 		schemaRecords = append(schemaRecords, record)
 	}
@@ -111,7 +127,80 @@ func (i *Inspector) InspectDatabaseMetadata() (*MetadataInspection, error) {
 		Path:          i.path,
 		DBHeader:      *i.dbHeader,
 		SchemaRecords: schemaRecords,
+		Skipped:       skipped,
 	}, nil
+}
+
+// tableLeafSource 把一个 table leaf cell 与它所在的页 inspection 配对，
+// 以便后续从 page.BTreePage.Raw 重组溢出 payload。
+type tableLeafSource struct {
+	cell TableLeafCell
+	page *PageInspection
+}
+
+// collectTableLeafCells 遍历以 root 为根的 table b-tree，收集所有叶子页上的 TableLeafCell。
+// 遍历骨架与 walkBTree 一致：visited 防环、坏子页降级为 SkippedPage 而非硬失败。
+// root 自身解析失败为硬错误。index 页不应出现在 sqlite_schema 树中，遇到则记为 skipped 并跳过。
+func (i *Inspector) collectTableLeafCells(root uint32) ([]tableLeafSource, []SkippedPage, error) {
+	rootInspection, err := i.InspectPage(root)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var sources []tableLeafSource
+	var skipped []SkippedPage
+	visited := map[uint32]bool{root: true}
+	i.gatherTableLeafCells(rootInspection, &sources, &skipped, visited)
+	return sources, skipped, nil
+}
+
+func (i *Inspector) gatherTableLeafCells(inspection *PageInspection, sources *[]tableLeafSource, skipped *[]SkippedPage, visited map[uint32]bool) {
+	header := inspection.BTreePage.PageHeader
+	switch header.PageKind.Value {
+	case LeafTableBTreePage:
+		for idx := range inspection.BTreePage.TableLeafCells {
+			*sources = append(*sources, tableLeafSource{
+				cell: inspection.BTreePage.TableLeafCells[idx],
+				page: inspection,
+			})
+		}
+		return
+	case InteriorTableBTreePage:
+		// 递归到每个子页。
+	default:
+		*skipped = append(*skipped, SkippedPage{
+			Page:   inspection.PageNumber,
+			Reason: fmt.Sprintf("unexpected page kind 0x%02x in table b-tree", header.PageKind.Value),
+		})
+		return
+	}
+
+	parent := inspection.PageNumber
+	children := make([]uint32, 0, len(inspection.BTreePage.TableInteriorCells)+1)
+	for _, cell := range inspection.BTreePage.TableInteriorCells {
+		children = append(children, cell.LeftChildPage.Value)
+	}
+	if header.RightMostPointer != nil {
+		children = append(children, header.RightMostPointer.Value)
+	}
+
+	for _, child := range children {
+		if child == 0 || visited[child] {
+			continue
+		}
+		visited[child] = true
+
+		childInspection, err := i.InspectPage(child)
+		if err != nil {
+			*skipped = append(*skipped, SkippedPage{
+				Page:   child,
+				Parent: parent,
+				Reason: err.Error(),
+			})
+			continue
+		}
+		i.gatherTableLeafCells(childInspection, sources, skipped, visited)
+	}
 }
 
 type PageInspection struct {

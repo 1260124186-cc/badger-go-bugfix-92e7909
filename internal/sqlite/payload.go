@@ -64,6 +64,95 @@ func decodeCellLocalPayload(cell []byte, pageKind PageKindType, payloadSize uint
 	}, nil
 }
 
+// readOverflowChain 跟随 SQLite 溢出页链读取剩余 payload。
+// 每个溢出页前 4 字节是下一个溢出页号（0 表示链终止），其余为 payload 字节。
+// remaining 为还需读取的字节数（总 payload 大小减去本地已存字节）。
+// 用 visited 集合防止溢出链成环导致死循环，坏页返回错误交由调用方降级。
+func (i *Inspector) readOverflowChain(firstPage uint32, remaining uint64) ([]byte, error) {
+	if i == nil {
+		return nil, fmt.Errorf("inspector is not open")
+	}
+	if remaining == 0 {
+		return nil, nil
+	}
+
+	usable := i.dbHeader.PageSize - uint32(i.dbHeader.ReservedBytesPerPage)
+	if usable <= 4 {
+		return nil, fmt.Errorf("usable page size %d too small for overflow page", usable)
+	}
+
+	out := make([]byte, 0, remaining)
+	visited := map[uint32]bool{}
+	current := firstPage
+	for remaining > 0 {
+		if current == 0 {
+			return nil, fmt.Errorf("overflow chain ended before payload was complete: %d bytes still missing", remaining)
+		}
+		if visited[current] {
+			return nil, fmt.Errorf("overflow chain contains cycle at page %d", current)
+		}
+		visited[current] = true
+
+		page, err := i.readPage(current)
+		if err != nil {
+			return nil, fmt.Errorf("read overflow page %d: %w", current, err)
+		}
+		if len(page) < 4 {
+			return nil, fmt.Errorf("overflow page %d is truncated", current)
+		}
+
+		next := binary.BigEndian.Uint32(page[0:4])
+		chunk := page[4:usable]
+		take := uint64(len(chunk))
+		if take > remaining {
+			take = remaining
+		}
+		out = append(out, chunk[:take]...)
+		remaining -= take
+		current = next
+	}
+
+	return out, nil
+}
+
+// assembleTableLeafPayload 把 table leaf cell 的本地 payload 与溢出链拼接成完整 payload。
+// 无溢出时直接返回本地 payload；有溢出时本地 payload + 溢出链剩余字节。
+// cell.Meta.StartOffset 是该 cell 在页内的起始偏移，page.BTreePage.Raw 是整页原始字节。
+func (i *Inspector) assembleTableLeafPayload(cell TableLeafCell, page *PageInspection) ([]byte, error) {
+	if i == nil || i.dbHeader == nil {
+		return nil, fmt.Errorf("database header is not loaded")
+	}
+	if page == nil {
+		return nil, fmt.Errorf("page inspection is nil")
+	}
+
+	start := cell.Meta.StartOffset
+	if start < 0 || start >= len(page.BTreePage.Raw) {
+		return nil, fmt.Errorf("cell offset %d out of page bounds %d", start, len(page.BTreePage.Raw))
+	}
+	cellBytes := page.BTreePage.Raw[start:]
+
+	payloadInfo, err := decodeCellLocalPayload(cellBytes, LeafTableBTreePage, cell.PayloadSize.Value, page.BTreePage.UsablePageBytes)
+	if err != nil {
+		return nil, fmt.Errorf("payload extraction: %w", err)
+	}
+
+	if payloadInfo.OverflowFirstPage == nil {
+		return payloadInfo.LocalPayload, nil
+	}
+
+	remaining := cell.PayloadSize.Value - uint64(len(payloadInfo.LocalPayload))
+	overflow, err := i.readOverflowChain(*payloadInfo.OverflowFirstPage, remaining)
+	if err != nil {
+		return nil, fmt.Errorf("overflow chain: %w", err)
+	}
+
+	full := make([]byte, 0, uint64(len(payloadInfo.LocalPayload))+remaining)
+	full = append(full, payloadInfo.LocalPayload...)
+	full = append(full, overflow...)
+	return full, nil
+}
+
 func localPayloadBytes(pageKind PageKindType, payloadSize uint64, usablePageBytes uint16) (uint64, error) {
 	usable := int64(usablePageBytes)
 	if usable < 12 {
